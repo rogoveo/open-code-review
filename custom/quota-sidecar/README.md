@@ -30,6 +30,6 @@ Supply credentials using OCR's normal secret mechanism; Authorization is forward
 
 Run exactly one shared proxy instance for all workers sharing the quota. It conservatively pools all keys and models routed through that instance. It cannot observe direct requests or traffic routed through other instances, and its accounting resets on restart. If the gateway has been used recently, wait one full window before admitting traffic after a restart. Choose a client request timeout sufficient for queueing, retries and streaming. Keep real policies and credentials out of the public branch.
 
-Keep the fork's main free of local changes and sync it from upstream. Use a separate checkout for this sidecar so OCR can run from a clean upstream release. If you also want to update the base of this branch, merge the synced main into custom/quota-sidecar; do not merge the sidecar branch into main. Run the tests after each update:
+The sidecar lives entirely under custom/quota-sidecar/; no upstream application files are modified. To update a fork that merged this directory into main, merge upstream/main into main, retaining the sidecar commits (do not reset main to upstream). Run the tests after each update:
 
     python3 -m unittest -v
