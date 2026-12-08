@@ -1,0 +1,80 @@
+name: Fork release v1.14.9-quota.1 Linux amd64
+on:
+  push:
+    branches: [release/v1.14.9-quota.1-linux-amd64]
+permissions: {}
+concurrency:
+  group: fork-release-v1.14.9-quota.1
+  cancel-in-progress: false
+env:
+  RELEASE_SHA: 2c34100a29d494ccc26f621771972e08d13b783b
+  RELEASE_TAG: v1.14.9-quota.1
+jobs:
+  build:
+    if: github.repository == 'rogoveo/open-code-review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2c34100a29d494ccc26f621771972e08d13b783b
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the built-in quota and SDK integration
+        run: go test -mod=readonly ./internal/llm -run '^TestQuota' -count=1 -v
+      - name: Build and verify Linux amd64 binary
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          build_date="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git_commit="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          go build -mod=readonly -ldflags "-s -w -X main.Version=$RELEASE_TAG -X main.GitCommit=$git_commit -X main.BuildDate=$build_date" -o dist/opencodereview-linux-amd64 ./cmd/opencodereview
+          dist/opencodereview-linux-amd64 version | grep -F "$RELEASE_TAG"
+          (cd dist && sha256sum opencodereview-linux-amd64 > sha256sum.txt)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-linux-amd64
+          path: dist/
+          if-no-files-found: error
+  release:
+    if: github.repository == 'rogoveo/open-code-review'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: release-linux-amd64
+          path: dist
+      - name: Create the tag and release on this fork only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c sha256sum.txt)
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Tag already exists; refusing to overwrite or reuse it."
+            exit 1
+          fi
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          case "$main_sha" in
+            "$RELEASE_SHA") ;;
+            bbff5567f1150c748a6571fa01a05329be6aa1ed)
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/main" -f sha="$RELEASE_SHA" -F force=false >/dev/null ;;
+            *) echo "main changed; refusing to publish without rechecking the merge."; exit 1 ;;
+          esac
+          gh release create "$RELEASE_TAG" dist/opencodereview-linux-amd64 dist/sha256sum.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --title "$RELEASE_TAG" \
+            --notes "Fork build ($RELEASE_SHA), Linux amd64 only. OpenAI Chat Completions quotas are built into the binary; configure OCR_LLM_QUOTA_JSON. No sidecar is required. GitHub only; no npm publication."
