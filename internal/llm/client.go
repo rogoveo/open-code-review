@@ -598,6 +598,7 @@ func encodingForModel(modelName string) string {
 type OpenAIClient struct {
 	cfg ClientConfig
 	sdk openai.Client
+	quotaEnabled bool
 }
 
 // NewOpenAIClient creates a new OpenAI-compatible LLM client.
@@ -617,15 +618,21 @@ func NewOpenAIClient(cfg ClientConfig) *OpenAIClient {
 
 	sdkBaseURL := strings.TrimSuffix(strings.TrimRight(cfg.URL, "/"), "/chat/completions")
 
+	httpClient := httpClientWithHeaderTimeout(cfg.Timeout)
+	quotaEnabled := installQuota(httpClient)
+	retries := 5
+	if quotaEnabled {
+		retries = 0 // The quota-aware transport owns HTTP retries.
+	}
 	opts := []openaiopt.RequestOption{
 		openaiopt.WithAPIKey(cfg.APIKey),
 		openaiopt.WithBaseURL(sdkBaseURL),
-		openaiopt.WithMaxRetries(5),
+		openaiopt.WithMaxRetries(retries),
 		openaiopt.WithHeader("User-Agent", userAgent("")),
 		openaiopt.WithRequestTimeout(cfg.Timeout),
-		openaiopt.WithHTTPClient(httpClientWithHeaderTimeout(cfg.Timeout)),
+		openaiopt.WithHTTPClient(httpClient),
 	}
-	if mw := retryCodesMiddleware(cfg.RetryCodes); mw != nil {
+	if mw := retryCodesMiddleware(cfg.RetryCodes); !quotaEnabled && mw != nil {
 		opts = append(opts, openaiopt.WithMiddleware(mw))
 	}
 	// Raw must register before the retry observer: the SDK wraps middlewares
@@ -641,6 +648,7 @@ func NewOpenAIClient(cfg ClientConfig) *OpenAIClient {
 	return &OpenAIClient{
 		cfg: cfg,
 		sdk: openai.NewClient(opts...),
+		quotaEnabled: quotaEnabled,
 	}
 }
 
@@ -733,7 +741,7 @@ func (c *OpenAIClient) CompletionsWithCtx(ctx context.Context, req ChatRequest) 
 	}
 
 	sdkResp, err := c.sdk.Chat.Completions.New(ctx, params, opts...)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if !c.quotaEnabled && errors.Is(err, io.ErrUnexpectedEOF) {
 		// The truncated response was observed as HTTP 200, so it is corrected here
 		// rather than in the defer: this SDK call ends now, and a second one is
 		// about to append its own attempts under the same logical request.
