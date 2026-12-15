@@ -1,0 +1,69 @@
+name: Fork release v1.14.13-quota.1 Linux amd64
+on:
+  push:
+    branches: [release/v1.14.13-quota.1-linux-amd64]
+permissions: {}
+concurrency:
+  group: fork-release-v1.14.13-quota.1
+  cancel-in-progress: false
+env:
+  EXPECTED_BASE: 2c34100a29d494ccc26f621771972e08d13b783b
+  UPSTREAM_SHA: d15d02ffda8f4319406af310d9fec1a2b32eedda
+  UPSTREAM_TAG: v1.14.13
+  RELEASE_TAG: v1.14.13-quota.1
+jobs:
+  build:
+    if: github.repository == 'rogoveo/open-code-review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      merge_sha: ${{ steps.stage.outputs.merge_sha }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2c34100a29d494ccc26f621771972e08d13b783b
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Merge the pinned upstream tag and retain quota files
+        id: stage
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_BASE"
+          git fetch --no-tags https://github.com/alibaba/open-code-review.git "refs/tags/$UPSTREAM_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$UPSTREAM_SHA"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            merge --no-ff --no-edit "$UPSTREAM_SHA"
+          git diff --exit-code "$EXPECTED_BASE" HEAD -- internal/llm/client.go ':(glob)internal/llm/quota*'
+
+          echo "merge_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the built-in quota and SDK integration
+        run: go test -mod=readonly ./internal/llm -run '^TestQuota' -count=1 -v
+      - name: Build and verify Linux amd64 binary
+        id: build
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          build_date="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git_commit="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          go build -mod=readonly -ldflags "-s -w -X main.Version=$RELEASE_TAG -X main.GitCommit=$git_commit -X main.BuildDate=$build_date" -o dist/opencodereview-linux-amd64 ./cmd/opencodereview
+          dist/opencodereview-linux-amd64 version | grep -F "$RELEASE_TAG"
+          LC_ALL=C file dist/opencodereview-linux-amd64 | grep -E "ELF 64-bit .*x86-64"
+          (cd dist && sha256sum opencodereview-linux-amd64 > sha256sum.txt)
+          echo "digest=$(cut -d ' ' -f1 dist/sha256sum.txt)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-linux-amd64
+          path: dist/
+          if-no-files-found: error
