@@ -1,0 +1,119 @@
+name: Fork release v1.14.15-quota.1 Linux amd64
+on:
+  push:
+    branches: [release/v1.14.15-quota.1-linux-amd64]
+permissions: {}
+concurrency:
+  group: fork-release-v1.14.15-quota.1
+  cancel-in-progress: false
+env:
+  EXPECTED_BASE: 2c34100a29d494ccc26f621771972e08d13b783b
+  UPSTREAM_SHA: 814bc27283301154d6cc056709fe1df8de157870
+  UPSTREAM_TAG: v1.14.15
+  RELEASE_TAG: v1.14.15-quota.1
+jobs:
+  build:
+    if: github.repository == 'rogoveo/open-code-review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2c34100a29d494ccc26f621771972e08d13b783b
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Merge the pinned upstream tag and retain quota files
+        id: stage
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_BASE"
+          git fetch --no-tags https://github.com/alibaba/open-code-review.git "refs/tags/$UPSTREAM_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$UPSTREAM_SHA"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            merge --no-ff --no-edit "$UPSTREAM_SHA"
+          test "$(git rev-parse HEAD:internal/llm/client.go)" = '82f41d2e0eb85e8d4884d94b26db37bf83fe83ca'
+          git diff --exit-code "$EXPECTED_BASE" HEAD -- ':(glob)internal/llm/quota*'
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the built-in quota and SDK integration
+        run: go test -mod=readonly ./internal/llm -run '^TestQuota' -count=1 -v
+      - name: Build and verify Linux amd64 binary
+        id: build
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          build_date="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git_commit="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          go build -mod=readonly -ldflags "-s -w -X main.Version=$RELEASE_TAG -X main.GitCommit=$git_commit -X main.BuildDate=$build_date" -o dist/opencodereview-linux-amd64 ./cmd/opencodereview
+          dist/opencodereview-linux-amd64 version | grep -F "$RELEASE_TAG"
+          LC_ALL=C file dist/opencodereview-linux-amd64 | grep -E "ELF 64-bit .*x86-64"
+          (cd dist && sha256sum opencodereview-linux-amd64 > sha256sum.txt)
+
+
+
+      - name: Preserve exact tested source in a separate encrypted bundle
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git branch "tested/$RELEASE_TAG" HEAD
+          git bundle create "$tmp/tested-source.bundle" "refs/heads/tested/$RELEASE_TAG"
+          git bundle verify "$tmp/tested-source.bundle"
+          {
+            printf 'merge=%s\n' "$(git rev-parse HEAD)"
+            printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            printf 'base=%s\n' "$EXPECTED_BASE"
+            printf 'upstream=%s\n' "$UPSTREAM_SHA"
+            printf 'binary_sha256=%s\n' "$(cut -d ' ' -f1 dist/sha256sum.txt)"
+          } > "$tmp/provenance.txt"
+          cat > "$tmp/recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEOzCCAqOgAwIBAgIUYblQShhealFLS0nIehs9qcj3L7cwDQYJKoZIhvcNAQEL
+          BQAwLTErMCkGA1UEAwwiT0NSIHNvdXJjZSBidW5kbGUgdjEuMTQuMTUtcXVvdGEu
+          MTAeFw0yNjEyMTgwNzA3MTdaFw0yODEyMTcwNzA3MTdaMC0xKzApBgNVBAMMIk9D
+          UiBzb3VyY2UgYnVuZGxlIHYxLjE0LjE1LXF1b3RhLjEwggGiMA0GCSqGSIb3DQEB
+          AQUAA4IBjwAwggGKAoIBgQDMjT8/kE+cz7pyqpmdXbdbybqbni/Xhsqfnlbfprej
+          PA+z4h+LvJEzn5RDPuwQxmemUVObxBgJIDsKT8uHMLyUZnw3WvpQlhG/x6eS4p4c
+          rncgq51dDMfny7oiI04ohtfj+c/Ek/nSBkAwTF5W/jf0XTUQ1+QSaMzRtCQbzLIJ
+          c01jMIUsLrJCKpLTO4ZKv9ZPRuSw+tLjIQJhVfZBTm8hd0fsnQAm6x4vZRGPIP7h
+          Y8vhnPc2dUoTWOkPdphOfhtavKzA8KgKkAu6p2/x9gPu5EWvVwN9qFK9jH+Aw2rF
+          ao+S3cM0nrXD3GsQEOFyyVx/SifDOaCQCmd5qjoBWZGa0e0KrMWdEthZwhuQWmAR
+          FoCn/SoRvuS3hVaBOkLOJi4lIVBr8gSnyWJbUvbk9p1gGyYRx55HpGtT6tH4kqok
+          gTlBUyRsa8wi4upM3Eg8fWo6Gk8pfnYiOdPOSiqoVt4ZotZY7ePIU00DgyLzwBjM
+          4wAPD43MbvKAnoazkU10pKMCAwEAAaNTMFEwHQYDVR0OBBYEFN1rreNY8lPU9mUu
+          3AKotJL1m2I/MB8GA1UdIwQYMBaAFN1rreNY8lPU9mUu3AKotJL1m2I/MA8GA1Ud
+          EwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBABLJ0xWkP6niPt07NGbX5hA9
+          K7lk8cYqWuox9GKX/st9HEalphuM9jJTuh9rFz64y4RAB7ZB9iHD5XxZvP0aYSjH
+          ANmYLF7JG7He9ujcDkM2a4J8Uoc03WjYBXCzjkLOfpZmWhUzVVOYYSX6J55JpJEO
+          bYze+T9Ljq06ftuM6pxn05LedxFyL/z0jR8+E220bT/YbII/wqSGX17FuksRU1PQ
+          11lLxWmagaNbIKHSjN1g+rcI2Xhzt4CM1VWIK6inKhQM/+/zUQABB+mb/jdZeudM
+          cXtnbyAbibHRuxzYcENLJTe3xaxARHcUbwONDlou0Ui3WyWvkRR1Hp06UJpuj33K
+          bhkJdkdOUdRgNkCGiugVPZKwNg3tpT+3T+BtjwI2ZmiwphVV5r3qcJ7Af8G56qmt
+          fbTWYYoTm6dd9bTehhSi0cKCo/tArkS3vdw2gdcGyf36OwYpxhRPAMG4KuhM/u1f
+          GyZepSPxmyc06MlOBXgo3oS4ESm49rABelLIrWKc7A==
+          -----END CERTIFICATE-----
+          CERT
+          mkdir -p sealed
+          tar -C "$tmp" -cf "$tmp/source.tar" tested-source.bundle provenance.txt
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$tmp/source.tar" -out sealed/tested-source.cms "$tmp/recipient.pem"
+          test -s sealed/tested-source.cms
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tested-source-encrypted
+          path: sealed/tested-source.cms
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-linux-amd64
+          path: dist/
+          if-no-files-found: error
