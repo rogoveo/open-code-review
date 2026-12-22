@@ -1,0 +1,124 @@
+name: Fork release v1.14.17-quota.1 Linux amd64
+on:
+  push:
+    branches: [release/v1.14.17-quota.1-linux-amd64]
+permissions: {}
+concurrency:
+  group: fork-release-v1.14.17-quota.1
+  cancel-in-progress: false
+env:
+  EXPECTED_BASE: 2c34100a29d494ccc26f621771972e08d13b783b
+  UPSTREAM_SHA: b3d51d1260798705a67a6e771b5d2c1b35d1bc79
+  UPSTREAM_TAG: v1.14.17
+  RELEASE_TAG: v1.14.17-quota.1
+jobs:
+  build:
+    if: github.repository == 'rogoveo/open-code-review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2c34100a29d494ccc26f621771972e08d13b783b
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Merge the pinned upstream tag and retain quota files
+        id: stage
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_BASE"
+          git fetch --no-tags https://github.com/alibaba/open-code-review.git "refs/tags/$UPSTREAM_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$UPSTREAM_SHA"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            merge --no-ff --no-edit "$UPSTREAM_SHA"
+          test "$(git rev-parse HEAD:internal/llm/client.go)" = '82f41d2e0eb85e8d4884d94b26db37bf83fe83ca'
+          git diff --exit-code "$EXPECTED_BASE" HEAD -- ':(glob)internal/llm/quota*'
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the built-in quota and SDK integration
+        run: go test -mod=readonly ./internal/llm -run '^TestQuota' -count=1 -v
+      - name: Test upstream grouping and opt-in planning with synthetic inputs
+        run: |
+          set -euo pipefail
+          go test -mod=readonly ./internal/agent -run '^(TestGroupingAdaptiveDefault|TestGroupingLinkedPairs|TestGroupingHardLimitsOnly|TestGroupingCoordinatedMove|TestGroupDiffs_LLMSuccess|TestGroupDiffs_LLMError_Fallback|TestGroupDiffs_AtFileThresholdCallsLLM|TestGroupDiffs_SmallLowChurnBundles)$' -count=1 -v
+          go test -mod=readonly ./cmd/opencodereview -run '^TestReviewPlanningOptIn$' -count=1 -v
+      - name: Build and verify Linux amd64 binary
+        id: build
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          build_date="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git_commit="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          go build -mod=readonly -ldflags "-s -w -X main.Version=$RELEASE_TAG -X main.GitCommit=$git_commit -X main.BuildDate=$build_date" -o dist/opencodereview-linux-amd64 ./cmd/opencodereview
+          dist/opencodereview-linux-amd64 version | grep -F "$RELEASE_TAG"
+          LC_ALL=C file dist/opencodereview-linux-amd64 | grep -E "ELF 64-bit .*x86-64"
+          (cd dist && sha256sum opencodereview-linux-amd64 > sha256sum.txt)
+
+
+
+      - name: Preserve exact tested source in a separate encrypted bundle
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git branch "tested/$RELEASE_TAG" HEAD
+          git bundle create "$tmp/tested-source.bundle" "refs/heads/tested/$RELEASE_TAG"
+          git bundle verify "$tmp/tested-source.bundle"
+          {
+            printf 'merge=%s\n' "$(git rev-parse HEAD)"
+            printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            printf 'base=%s\n' "$EXPECTED_BASE"
+            printf 'upstream=%s\n' "$UPSTREAM_SHA"
+            printf 'binary_sha256=%s\n' "$(cut -d ' ' -f1 dist/sha256sum.txt)"
+          } > "$tmp/provenance.txt"
+          cat > "$tmp/recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEOzCCAqOgAwIBAgIUUpfs0IToW546aSDfyM5qeNFSsJwwDQYJKoZIhvcNAQEL
+          BQAwLTErMCkGA1UEAwwiT0NSIHNvdXJjZSBidW5kbGUgdjEuMTQuMTctcXVvdGEu
+          MTAeFw0yNjEyMjIwNzAyNTBaFw0yODEyMjEwNzAyNTBaMC0xKzApBgNVBAMMIk9D
+          UiBzb3VyY2UgYnVuZGxlIHYxLjE0LjE3LXF1b3RhLjEwggGiMA0GCSqGSIb3DQEB
+          AQUAA4IBjwAwggGKAoIBgQDPwHGhuMrzYW54QTKVXSHUvMGO50X+fYgai5L/OGlg
+          I/ER5m76J4a6tZ5c7xE5Kv5QjaXdKb7exTB16yZ8lVdXCVBChJLFP3nfBv1ZrRaS
+          1P78zhLHE0hakRieZrmUmIcAbv54Qy8T55oQGgTX5zLMuqbBSNb5Q+FZfUF1eh5h
+          dW5XlIi8uecaESVZ1p3nMTRJyDt9n79hWTnB2lQEAjQVYKtGtUkYtZVH73GamAFy
+          y4LBrv5MHhkLfyz97NZX1arahMEqxfSnCNQqIB5UM1G35p1zsFm6CvbaliuzlaHR
+          nVCp6kMvEEPeYvHwSq472uD1VgxTo42erp50yo7bXJcBgOtIYd0oCXnxBExufGuS
+          PS8zJ1Qh8WZsQhXKY/UpeYLnf0SlonltA9K0cdXCeyCWnvhD8ZzrVSOPiyBsfQ1e
+          1JlI65KbaIDLaxIMJ5sB/mGVFshI9nUcE5iKw5lc0WkOczWwwFN8XXNyKpLo69yn
+          QumNo+Y7VpvY6keVmbZ3KaECAwEAAaNTMFEwHQYDVR0OBBYEFJXFIFGbLz4rOMWQ
+          lHEGRcrSyFnXMB8GA1UdIwQYMBaAFJXFIFGbLz4rOMWQlHEGRcrSyFnXMA8GA1Ud
+          EwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBAJZ8m2wmeLA/v/H+0SJxctmg
+          sC0/QMQ6dPpcmMiQUk8YuE0Aug+zMMqV/zAFFkuYCbV77DgeoTegZb+yObrkwEKO
+          HLK1Mudj0YXfsdgPKXUvWubb30qAhZPaU+DP28Mly8H7qJg8Bn1PMpIgl36s1N94
+          3Ed1GioDujcWxmGEJxIlVSocsT1qu9tHgDicy5Z0m160yJ5mdTVv6ZqbCPHnpcUn
+          2MMDFYjpbNsLlpuEQUWITY1VYHFSh6CruKwO0a4eTdGqTgTC/sNOWNGs7HQDBzzs
+          C02c+y3Vn1D6ktD/rx1iFOSWv3UYHAfOmmpWo8XxgGun6K1GJIFFlXwRC7NPNyDy
+          QdE4YI7ySXZc0i9kwrheIIStmyKAOSoXQwlcFmmdQVmRp7Nx6hFVDdsLG6PVRqUB
+          GETxM5rKKoM+0AuNq1nM6SZgliHeURANOeqQuL2wo2FZBeYf5jwcYZ+PPciNEyTW
+          7Ph6FTSczKTAt5pgx8qZRo2w84O4fXcEu7I7IGvAJw==
+          -----END CERTIFICATE-----
+          CERT
+          mkdir -p sealed
+          tar -C "$tmp" -cf "$tmp/source.tar" tested-source.bundle provenance.txt
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$tmp/source.tar" -out sealed/tested-source.cms "$tmp/recipient.pem"
+          test -s sealed/tested-source.cms
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tested-source-encrypted
+          path: sealed/tested-source.cms
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-linux-amd64
+          path: dist/
+          if-no-files-found: error
