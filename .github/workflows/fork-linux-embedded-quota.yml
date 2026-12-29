@@ -1,0 +1,215 @@
+name: Fork release v1.15.5-quota.1 Linux amd64
+on:
+  push:
+    branches: [release/v1.15.5-quota.1-linux-amd64]
+permissions: {}
+concurrency:
+  group: fork-release-v1.15.5-quota.1
+  cancel-in-progress: false
+env:
+  EXPECTED_BASE: 2c34100a29d494ccc26f621771972e08d13b783b
+  UPSTREAM_SHA: fcc59d0f86d7ea7249d9678eb3efa71327c42576
+  UPSTREAM_TAG: v1.15.5
+  RELEASE_TAG: v1.15.5-quota.1
+jobs:
+  build:
+    if: github.repository == 'rogoveo/open-code-review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2c34100a29d494ccc26f621771972e08d13b783b
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Merge the pinned upstream tag and retain quota files
+        id: stage
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_BASE"
+          git fetch --no-tags https://github.com/alibaba/open-code-review.git "refs/tags/$UPSTREAM_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$UPSTREAM_SHA"
+          if git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' merge --no-ff --no-commit "$UPSTREAM_SHA"; then
+            echo "Expected the reviewed client.go conflict; refusing unexpected merge state" >&2
+            exit 1
+          fi
+          test "$(git rev-parse MERGE_HEAD)" = "$UPSTREAM_SHA"
+          test "$(git diff --name-only --diff-filter=U)" = 'internal/llm/client.go'
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git show :1:internal/llm/client.go > "$tmp/base"
+          git show :2:internal/llm/client.go > "$tmp/fork"
+          git show :3:internal/llm/client.go > "$tmp/upstream"
+          test "$(git hash-object "$tmp/upstream")" = 'ea0c6dabfbace5faf983fb7c631768f39406e450'
+          rc=0
+          git merge-file -p -L fork -L base -L upstream "$tmp/fork" "$tmp/base" "$tmp/upstream" > "$tmp/conflicted" || rc=$?
+          test "$rc" = 1
+          python3 - "$tmp/conflicted" <<'PY'
+          from pathlib import Path
+          import sys
+          s = Path(sys.argv[1]).read_text()
+          old = "<<<<<<< fork\n\t\topenaiopt.WithMaxRetries(retries),\n=======\n\t\topenaiopt.WithMaxRetries(cfg.sdkMaxRetries()),\n>>>>>>> upstream"
+          assert s.count(old) == 1
+          assert s.count("\tretries := 5\n") == 1
+          s = s.replace(old, "\t\topenaiopt.WithMaxRetries(retries),").replace("\tretries := 5\n", "\tretries := cfg.sdkMaxRetries()\n")
+          assert "<<<<<<<" not in s and ">>>>>>>" not in s
+          Path("internal/llm/client.go").write_text(s)
+          PY
+          test "$(git hash-object internal/llm/client.go)" = '3ec0082d98936721d7ee276f99da1f209ab80f22'
+          test ! -e internal/llm/sdk_quota_retry_test.go
+          cat > internal/llm/sdk_quota_retry_test.go <<'GO'
+          package llm
+
+          import (
+              "context"
+              "fmt"
+              "net/http"
+              "net/http/httptest"
+              "os"
+              "os/exec"
+              "sync/atomic"
+              "testing"
+              "time"
+          )
+
+          // Run with an isolated process quota, which intentionally latches after
+          // repeated 429s and cannot be reset within a running application.
+          func TestQuotaSDKRetriesRemainTransportOwned(t *testing.T) {
+              if os.Getenv("OCR_TEST_QUOTA_RETRY_CHILD") != "1" {
+                  cmd := exec.Command(os.Args[0], "-test.run=^TestQuotaSDKRetriesRemainTransportOwned$", "-test.v")
+                  cmd.Env = append(os.Environ(), "OCR_TEST_QUOTA_RETRY_CHILD=1")
+                  if out, err := cmd.CombinedOutput(); err != nil {
+                      t.Fatalf("isolated quota regression: %v\n%s", err, out)
+                  } else {
+                      t.Logf("%s", out)
+                  }
+                  return
+              }
+              t.Setenv(quotaEnv, "{\"budget\":100,\"window_seconds\":1,\"concurrency\":1,\"tiers\":[{\"max_tokens\":8000,\"units\":1}],\"context_window\":8192,\"output_reserve\":512,\"output_field\":\"max_tokens\"}")
+              var attempts, status atomic.Int32
+              status.Store(http.StatusInternalServerError)
+              server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+                  attempts.Add(1)
+                  w.Header().Set("Content-Type", "application/json")
+                  w.Header().Set("Retry-After", "0")
+                  w.Header().Set("Retry-After-Ms", "0")
+                  w.WriteHeader(int(status.Load()))
+                  fmt.Fprint(w, "{\"error\":{\"type\":\"api_error\",\"message\":\"busy\"}}")
+              }))
+              defer server.Close()
+              retries := 3
+              client := NewOpenAIClient(ClientConfig{URL: server.URL+"/v1", APIKey:"test-key", Model:"test-model", Timeout:20*time.Second, MaxRetries:&retries})
+              req := ChatRequest{Messages: []Message{{Role:"user", Content:"hello"}}, MaxTokens:64}
+              if _, err := client.CompletionsWithCtx(context.Background(), req); err == nil || attempts.Load() != 3 {
+                  t.Fatalf("quota transport should make exactly three 500 attempts, got %d, err=%v", attempts.Load(), err)
+              }
+              attempts.Store(0)
+              status.Store(http.StatusTooManyRequests)
+              if _, err := client.CompletionsWithCtx(context.Background(), req); err == nil || attempts.Load() != 2 {
+                  t.Fatalf("quota transport should make exactly two 429 attempts, got %d, err=%v", attempts.Load(), err)
+              }
+              if _, err := client.CompletionsWithCtx(context.Background(), req); err == nil || attempts.Load() != 2 {
+                  t.Fatalf("latched stop should prevent further upstream requests, got %d, err=%v", attempts.Load(), err)
+              }
+          }
+          GO
+          git add internal/llm/client.go internal/llm/sdk_quota_retry_test.go
+          test -z "$(git diff --name-only --diff-filter=U)"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Merge upstream v1.15.5 preserving quota-owned retries"
+          test "$(git rev-parse HEAD:internal/llm/client.go)" = '3ec0082d98936721d7ee276f99da1f209ab80f22'
+          git diff --exit-code "$EXPECTED_BASE" HEAD -- ':(glob)internal/llm/quota*'
+          git diff --check HEAD^2 HEAD
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the built-in quota and SDK integration
+        run: |
+          set -euo pipefail
+          go test -mod=readonly ./internal/llm -run '^TestQuota' -count=1 -v
+          go test -mod=readonly ./internal/llm -run '^TestClientsHonorConfiguredMaxRetries$/^openai$/^(zero|one)$' -count=1 -v
+      - name: Test upstream grouping and opt-in planning with synthetic inputs
+        run: |
+          set -euo pipefail
+          go test -mod=readonly ./internal/agent -run 'Test(Grouping|RelatedContextBudget|DispatchSubtasks_TokenBudget)' -count=1 -v
+          go test -mod=readonly ./cmd/opencodereview -run 'Test.*(MaxTools|ReviewPlanning)' -count=1 -v
+      - name: Test upstream review task, scan, session and telemetry regressions
+        run: go test -mod=readonly ./internal/reviewtask ./internal/scan ./internal/session ./internal/telemetry -count=1
+      - name: Build and verify Linux amd64 binary
+        id: build
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          build_date="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git_commit="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          go build -mod=readonly -ldflags "-s -w -X main.Version=$RELEASE_TAG -X main.GitCommit=$git_commit -X main.BuildDate=$build_date" -o dist/opencodereview-linux-amd64 ./cmd/opencodereview
+          dist/opencodereview-linux-amd64 version | grep -F "$RELEASE_TAG"
+          LC_ALL=C file dist/opencodereview-linux-amd64 | grep -E "ELF 64-bit .*x86-64"
+          (cd dist && sha256sum opencodereview-linux-amd64 > sha256sum.txt)
+
+
+
+      - name: Preserve exact tested source in a separate encrypted bundle
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git branch "tested/$RELEASE_TAG" HEAD
+          git bundle create "$tmp/tested-source.bundle" "refs/heads/tested/$RELEASE_TAG"
+          git bundle verify "$tmp/tested-source.bundle"
+          {
+            printf 'merge=%s\n' "$(git rev-parse HEAD)"
+            printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            printf 'base=%s\n' "$EXPECTED_BASE"
+            printf 'upstream=%s\n' "$UPSTREAM_SHA"
+            printf 'binary_sha256=%s\n' "$(cut -d ' ' -f1 dist/sha256sum.txt)"
+          } > "$tmp/provenance.txt"
+          cat > "$tmp/recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEOTCCAqGgAwIBAgIUDhAzjfRw8aUipkVQNLPDIUwkFXUwDQYJKoZIhvcNAQEL
+          BQAwLDEqMCgGA1UEAwwhT0NSIHNvdXJjZSBidW5kbGUgdjEuMTUuNS1xdW90YS4x
+          MB4XDTI2MTIyOTA3MDIyM1oXDTI4MTIyODA3MDIyM1owLDEqMCgGA1UEAwwhT0NS
+          IHNvdXJjZSBidW5kbGUgdjEuMTUuNS1xdW90YS4xMIIBojANBgkqhkiG9w0BAQEF
+          AAOCAY8AMIIBigKCAYEAoE9IT4OMxuty+vPSnKRbALYMJRL+n9gXRxR/J32giWil
+          rV45T8scFbC7RII54Q5/rOHbDkAH9ozwy2NVKQFedSpiDIXlpgEzjHZOSFA9iAys
+          L+npGg28udUCtc/Hd740oj3gvbzTZLntyZ07w1qIOe+S/NVp1auTUYL8KXYY9Let
+          tGQtkruaJQESagk2ul9UbwZNVqskHsN7o9gyuNe29ZjdYdmBrj+DcPn5zL+pHrie
+          OCigDOHkt4zxvDyEbWk7QSEvYHg13ikqbn5J9Lt/VetzCW47U3MsGUCqn6tNrhLR
+          agQ8JjFXVEGBziUn05fujr6Gkm1g6laReWNrS7yuTlrko7TcrWFlRxVAod6rKGxQ
+          WjHq6yn0az0xELxSIoaButvdVVjenENOmFEdAtW0FCsMVITlljjrNocIGxmE+0Df
+          9sh2hUNYLj/qh/AzCZOkEfzClz2k9W5ANcs9ZRm46htL5r2g0nGSJ0jeC1AYQVPg
+          0AdBmd7uSSNjx2UxXKctAgMBAAGjUzBRMB0GA1UdDgQWBBTjCoIjZ/ktyJst3TuZ
+          gTMPO6+LLDAfBgNVHSMEGDAWgBTjCoIjZ/ktyJst3TuZgTMPO6+LLDAPBgNVHRMB
+          Af8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQB6+i7HON7FaW4KpGIUDD2uMx1M
+          4SZIShnI30NpXHV2UlRfaH4VxSo5QmVolUoo60dUgQb9GLoS2JBOoHzW+4+iFJ8a
+          L7eMuDDmGzEViv55J5WFgpIessPKDqALASaa8uZRqOo11X1tC9T1EGveYGcetkQn
+          Mf0+K+T1pMpw/JzfyZYGdIpQXxW/Q9qRSaCsnDUlRi58FSeasxcrF5lijJQXo2oT
+          nscQsK/g67Osj00MA9v/HMF6trBjdohCJX8ZRF72R7GOMZMIGiIytfr35+Svw6aY
+          h9mkXfPiu4m4qxve+FFtg2CB81wwGaj4kGU2KaNtG1CFXeeJIIXoiH4fyoAMSRRy
+          v2eln2enKXQa8DgLK0ZgDQzIVMknZthDdBlXL8kkEwRMY5L3u7IamGHzb5bGrRbx
+          UqPOBUSkqLKn9ksn/Bey97nE3LJ2hmP+8lzDnN3ylzdC2M07lGXbCOscL7K6TAXs
+          rOUen4DtcjsdxNx03xcoGxA/4rRmyLFSyjVP9lE=
+          -----END CERTIFICATE-----
+          CERT
+          mkdir -p sealed
+          tar -C "$tmp" -cf "$tmp/source.tar" tested-source.bundle provenance.txt
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$tmp/source.tar" -out sealed/tested-source.cms "$tmp/recipient.pem"
+          test -s sealed/tested-source.cms
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tested-source-encrypted
+          path: sealed/tested-source.cms
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-linux-amd64
+          path: dist/
+          if-no-files-found: error
